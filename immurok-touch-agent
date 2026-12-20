@@ -235,14 +235,20 @@ class Request:
         log("session start")
         s = PolkitAgent.Session.new(self.identity, self.cookie)
         s.connect("request", self.on_request)
-        s.connect("show-error", lambda _s, text: self.set_error(text))
-        s.connect("show-info", lambda *_: None)
+        s.connect("show-error", self.on_text)
+        s.connect("show-info", self.on_text)
         s.connect("completed", self.on_completed)
         self.session = s
         s.initiate()
 
-    def set_error(self, text):
-        self.pending_error = text
+    def on_text(self, session, text):
+        # pam_immurok reports its result as PAM text; relay it to the sheet.
+        kind = common.classify(text)
+        log("pam text", repr(text), kind)
+        if kind:
+            common.post_event(kind)
+        else:
+            self.pending_error = text
 
     def on_request(self, session, prompt, echo_on):
         log("request", repr(prompt), echo_on)
@@ -266,6 +272,8 @@ class Request:
         if self.done or session is not self.session:
             return
         if gained:
+            if self.sheet is None:
+                common.post_event("ok")
             self.finish()
         elif self.cancelled:
             self.finish(cancelled=True)

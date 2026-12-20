@@ -108,7 +108,15 @@ window.immurok-sheet { background: transparent; }
   font-size: 12px;
   color: rgba(245, 245, 247, 0.5);
 }
-.hint.ok { color: #30d158; }
+.hint.ok  { color: #30d158; }
+.hint.bad { color: #ff453a; }
+@keyframes buzz {
+  0% { transform: translateX(0); } 15% { transform: translateX(-10px); }
+  30% { transform: translateX(9px); } 45% { transform: translateX(-7px); }
+  60% { transform: translateX(5px); } 75% { transform: translateX(-3px); }
+  100% { transform: translateX(0); }
+}
+.sheet.buzz { animation: buzz 420ms ease-out; }
 
 .command {
   font-family: "SF Mono", "JetBrains Mono", monospace;
@@ -219,6 +227,10 @@ class Sheet(Gtk.Application):
         self.t0 = time.monotonic()
         self.closing = False
         self.exit_code = 0
+        self.state, self.state_t = "scan", 0.0   # scan | ok | bad
+        self.terminating = False
+        self.wall0 = time.time()
+        self.journal = None
 
     # ---------- UI ----------
     def do_activate(self):
@@ -341,6 +353,72 @@ class Sheet(Gtk.Application):
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.on_term)
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self.on_term)
 
+        if not self.agent_mode:
+            self.watch_results()
+
+    # ---------- result detection ----------
+    def watch_results(self):
+        # 1. Events relayed by immurok-touch-agent (polkit): ok/retry/denied/timeout.
+        if common:
+            self.seen = self.wall0
+            GLib.timeout_add(80, self.poll_events)
+        # 2. pam_immurok logs "Approved for user X" (covers sudo, which has no agent).
+        try:
+            import getpass
+            self.journal = subprocess.Popen(
+                ["journalctl", "-f", "-n", "0", "-o", "cat",
+                 "--grep", f"pam_immurok.*Approved for user {getpass.getuser()}$"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            GLib.io_add_watch(self.journal.stdout.fileno(), GLib.PRIORITY_DEFAULT,
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_journal)
+        except Exception:
+            self.journal = None
+
+    def on_journal(self, fd, cond):
+        line = os.read(fd, 4096)
+        if not line:
+            return False
+        if b"Approved" in line:
+            self.on_result("ok")
+        return True
+
+    def poll_events(self):
+        if self.closing:
+            return False
+        for t, kind in common.read_events(self.seen):
+            self.seen = max(self.seen, t)
+            self.on_result(kind)
+        return True
+
+    def on_result(self, kind):
+        if self.closing or self.state == "ok":
+            return
+        now = time.monotonic() - self.t0
+        if kind == "ok":
+            self.state, self.state_t = "ok", now
+            self.set_hint("Approved", "ok")
+            GLib.timeout_add(950, lambda: (self.leave(0), False)[1])
+        elif kind in ("retry", "denied"):
+            self.state, self.state_t = "bad", now
+            self.set_hint("Not recognized. Try again." if kind == "retry" else "Not recognized", "bad")
+            self.sheet.remove_css_class("buzz")
+            GLib.idle_add(lambda: (self.sheet.add_css_class("buzz"), False)[1])
+            if kind == "retry":
+                GLib.timeout_add(1400, self.back_to_scan)
+
+    def back_to_scan(self):
+        if self.state == "bad" and not self.closing:
+            self.state = "scan"
+            self.set_hint("Touch immurok to continue", None)
+        return False
+
+    def set_hint(self, text, cls):
+        self.hint.set_label(text)
+        for c in ("ok", "bad"):
+            self.hint.remove_css_class(c)
+        if cls:
+            self.hint.add_css_class(cls)
+
     def draw_glyph(self, area, cr, w, h):
         s = min(w, h)
         t = time.monotonic() - self.t0
@@ -361,28 +439,71 @@ class Sheet(Gtk.Application):
         else:
             R *= 0.86
 
-        # A soft scan band sweeps bottom -> top; ridges brighten as it passes.
-        period = 2.2
-        band = 1.3 - 2.6 * ((t % period) / period)
-        cr.set_line_width(max(1.8, s * 0.034))
-        cr.set_line_cap(1)   # ROUND
-        cr.set_line_join(1)  # ROUND
-        for r, left, right, gaps in RIDGES:
-            pts = ridge_points(r, left, right)
-            n = len(pts) - 1
-            for i in range(n):
-                f = i / n
-                if any(g0 <= f <= g1 for g0, g1 in gaps):
-                    continue
-                (x0, y0), (x1, y1) = pts[i], pts[i + 1]
-                my = (y0 + y1) / 2
-                lit = math.exp(-((my - band) ** 2) / 0.05)
-                k = (my + 1) / 2  # 0 top .. 1 bottom
-                # Touch ID pink at the top easing to coral at the bottom.
-                rr, gg, bb = 1.0, 0.20 + 0.20 * k, 0.36 - 0.10 * k
-                cr.set_source_rgba(rr, min(1, gg + 0.40 * lit), min(1, bb + 0.35 * lit), 0.78 + 0.22 * lit)
-                cr.move_to(cx + x0 * R, cy + y0 * R)
-                cr.line_to(cx + x1 * R, cy + y1 * R)
+        since = t - self.state_t
+        ok_p = 0.0
+        if self.state == "ok":
+            ok_p = min(1.0, since / 0.38)
+            ok_p = 1 - (1 - ok_p) ** 3                       # ease-out
+        bad = self.state == "bad"
+
+        # Ridges: scan band in the normal state, red when rejected, and they
+        # shrink away into the tick on success.
+        if ok_p < 1:
+            period = 2.2
+            band = 1.3 - 2.6 * ((t % period) / period)
+            Rr = R * (1 - 0.35 * ok_p)
+            cr.set_line_width(max(1.8, s * 0.034))
+            cr.set_line_cap(1)   # ROUND
+            cr.set_line_join(1)  # ROUND
+            for r, left, right, gaps in RIDGES:
+                pts = ridge_points(r, left, right)
+                n = len(pts) - 1
+                for i in range(n):
+                    f = i / n
+                    if any(g0 <= f <= g1 for g0, g1 in gaps):
+                        continue
+                    (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+                    my = (y0 + y1) / 2
+                    k = (my + 1) / 2  # 0 top .. 1 bottom
+                    if bad:
+                        a = 0.95 - 0.25 * min(1.0, since / 0.6)
+                        cr.set_source_rgba(1.0, 0.27, 0.23, a)
+                    else:
+                        lit = math.exp(-((my - band) ** 2) / 0.05)
+                        rr, gg, bb = 1.0, 0.20 + 0.20 * k, 0.36 - 0.10 * k
+                        cr.set_source_rgba(rr, min(1, gg + 0.40 * lit), min(1, bb + 0.35 * lit),
+                                           (0.78 + 0.22 * lit) * (1 - ok_p))
+                    cr.move_to(cx + x0 * Rr, cy + y0 * Rr)
+                    cr.line_to(cx + x1 * Rr, cy + y1 * Rr)
+                    cr.stroke()
+
+        # Success: green ring draws round, then the tick strokes in.
+        if self.state == "ok":
+            ring = min(1.0, since / 0.42)
+            ring = 1 - (1 - ring) ** 3
+            cr.set_line_cap(1)
+            cr.set_line_width(max(2.4, s * 0.05))
+            cr.set_source_rgba(0.19, 0.82, 0.35, 1)
+            rad = R * 0.92
+            cr.arc(cx, cy, rad, -math.pi / 2, -math.pi / 2 + 2 * math.pi * ring)
+            cr.stroke()
+            tick = max(0.0, min(1.0, (since - 0.22) / 0.30))
+            if tick > 0:
+                pts = [(-0.38, 0.02), (-0.10, 0.30), (0.42, -0.26)]
+                seg1 = math.dist(pts[0], pts[1])
+                seg2 = math.dist(pts[1], pts[2])
+                d = tick * (seg1 + seg2)
+                cr.set_line_width(max(3.0, s * 0.065))
+                cr.move_to(cx + pts[0][0] * rad, cy + pts[0][1] * rad)
+                if d <= seg1:
+                    u = d / seg1
+                    cr.line_to(cx + (pts[0][0] + (pts[1][0] - pts[0][0]) * u) * rad,
+                               cy + (pts[0][1] + (pts[1][1] - pts[0][1]) * u) * rad)
+                else:
+                    u = (d - seg1) / seg2
+                    cr.line_to(cx + pts[1][0] * rad, cy + pts[1][1] * rad)
+                    cr.line_to(cx + (pts[1][0] + (pts[2][0] - pts[1][0]) * u) * rad,
+                               cy + (pts[1][1] + (pts[2][1] - pts[1][1]) * u) * rad)
                 cr.stroke()
 
     # ---------- lifecycle ----------
@@ -396,14 +517,28 @@ class Sheet(Gtk.Application):
         self.leave(1)
 
     def on_term(self):
-        self.leave(0)
+        # The daemon closes us the same way on success, failure and timeout.
+        # Give the result a moment to arrive so a success can show the tick.
+        if self.state != "ok" and not self.terminating:
+            self.terminating = True
+            GLib.timeout_add(450, self.term_deadline)
         return GLib.SOURCE_REMOVE
+
+    def term_deadline(self):
+        if self.state != "ok":
+            self.leave(0)
+        return False
 
     def leave(self, code):
         if self.closing:
             return
         self.closing = True
         self.exit_code = code
+        if self.journal:
+            try:
+                self.journal.terminate()
+            except Exception:
+                pass
         self.sheet.add_css_class("leaving")
         GLib.timeout_add(170, self.quit)
 

@@ -58,7 +58,8 @@ if (( POLKIT )); then
       systemctl --user disable --now "$unit" 2>/dev/null || systemctl --user stop "$unit" || true
     fi
   done
-  systemctl --user enable --now immurok-touch-agent.service
+  systemctl --user enable immurok-touch-agent.service
+  systemctl --user restart immurok-touch-agent.service
   sleep 1
   systemctl --user is-active --quiet immurok-touch-agent.service \
     || warn "immurok-touch-agent failed to start; see: journalctl --user -u immurok-touch-agent"

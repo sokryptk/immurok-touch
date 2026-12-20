@@ -113,3 +113,52 @@ def read_context(max_age=15):
     except (OSError, ValueError):
         pass
     return None
+
+
+# --- result events --------------------------------------------------------
+# immurok's daemon closes the fingerprint sheet with the same SIGTERM whether
+# the touch was accepted, rejected or timed out. The polkit agent sees PAM's
+# text messages ("Approved!", "2 attempts left, touch again...", "Denied",
+# "Timeout") and relays them here so the sheet can show a tick or a buzz.
+
+EVENTS_FILE = os.path.join(RUNTIME, "immurok-touch-events")
+
+
+def classify(text):
+    low = (text or "").lower()
+    if "approved" in low:
+        return "ok"
+    if "touch again" in low or " left" in low:
+        return "retry"
+    if "denied" in low:
+        return "denied"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    return None
+
+
+def post_event(kind):
+    try:
+        if os.path.exists(EVENTS_FILE) and os.path.getsize(EVENTS_FILE) > 8192:
+            os.unlink(EVENTS_FILE)
+        with open(EVENTS_FILE, "a") as f:
+            f.write(f"{time.time():.3f} {kind}\n")
+    except OSError:
+        pass
+
+
+def read_events(since):
+    """[(t, kind)] posted after `since` (wall-clock seconds)."""
+    out = []
+    try:
+        with open(EVENTS_FILE) as f:
+            for line in f:
+                t, _, kind = line.strip().partition(" ")
+                try:
+                    if float(t) > since:
+                        out.append((float(t), kind))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out

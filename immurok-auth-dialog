@@ -404,11 +404,18 @@ class Sheet(Gtk.Application):
             self.sheet.remove_css_class("buzz")
             GLib.idle_add(lambda: (self.sheet.add_css_class("buzz"), False)[1])
             if kind == "retry":
-                GLib.timeout_add(1400, self.back_to_scan)
+                # The key is already waiting for the next touch: flash red, then
+                # straight back to scanning. Only the hint text lingers.
+                GLib.timeout_add(450, self.back_to_scan)
+                GLib.timeout_add(1600, self.clear_hint)
 
     def back_to_scan(self):
         if self.state == "bad" and not self.closing:
             self.state = "scan"
+        return False
+
+    def clear_hint(self):
+        if self.state == "scan" and not self.closing:
             self.set_hint("Touch immurok to continue", None)
         return False
 
@@ -466,7 +473,7 @@ class Sheet(Gtk.Application):
                     my = (y0 + y1) / 2
                     k = (my + 1) / 2  # 0 top .. 1 bottom
                     if bad:
-                        a = 0.95 - 0.25 * min(1.0, since / 0.6)
+                        a = 0.95 - 0.35 * min(1.0, since / 0.45)
                         cr.set_source_rgba(1.0, 0.27, 0.23, a)
                     else:
                         lit = math.exp(-((my - band) ** 2) / 0.05)
@@ -519,7 +526,9 @@ class Sheet(Gtk.Application):
     def on_term(self):
         # The daemon closes us the same way on success, failure and timeout.
         # Give the result a moment to arrive so a success can show the tick.
-        if self.state != "ok" and not self.terminating:
+        if self.state == "bad":
+            self.leave(0)
+        elif self.state != "ok" and not self.terminating:
             self.terminating = True
             GLib.timeout_add(450, self.term_deadline)
         return GLib.SOURCE_REMOVE

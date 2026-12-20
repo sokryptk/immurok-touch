@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-immurok-touchsheet - drop-in replacement for /usr/bin/immurok-auth-dialog
+immurok-touch - drop-in replacement for /usr/bin/immurok-auth-dialog
 with a macOS Touch ID-style sheet. The immurok session agent launches the
 dialog that sits next to its own executable, so install.sh runs a copy of
 the agent from the same folder as this file.
@@ -26,7 +26,7 @@ LAYER_LIB = "/usr/lib/libgtk4-layer-shell.so"
 def _fallback():
     import traceback
     try:
-        with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "touchsheet.log"), "a") as f:
+        with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "immurok-touch.log"), "a") as f:
             f.write(traceback.format_exc() + "\n")
     except Exception:
         pass
@@ -35,9 +35,9 @@ def _fallback():
 
 # gtk4-layer-shell must be loaded before libwayland-client; re-exec once with
 # it preloaded. execve keeps our PID, so the daemon's SIGTERM still reaches us.
-if os.environ.get("IMMUROK_TOUCHSHEET_PRELOADED") != "1" and os.path.exists(LAYER_LIB):
+if os.environ.get("IMMUROK_TOUCH_PRELOADED") != "1" and os.path.exists(LAYER_LIB):
     env = dict(os.environ)
-    env["IMMUROK_TOUCHSHEET_PRELOADED"] = "1"
+    env["IMMUROK_TOUCH_PRELOADED"] = "1"
     env["LD_PRELOAD"] = (LAYER_LIB + " " + env.get("LD_PRELOAD", "")).strip()
     os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], env)
 
@@ -45,7 +45,7 @@ if os.environ.get("IMMUROK_TOUCHSHEET_PRELOADED") != "1" and os.path.exists(LAYE
 # the GTK import); it becomes the blurred backdrop. ~0.1 s at 4K.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 try:
-    import touchsheet_common as common
+    import immurok_touch_common as common
     _CAPTURE, _MONITOR = common.start_capture()
 except Exception:
     common, _CAPTURE, _MONITOR = None, None, None
@@ -211,7 +211,7 @@ def ridge_points(r, left, right, n=90):
 
 class Sheet(Gtk.Application):
     def __init__(self, agent_mode, command, timeout):
-        super().__init__(application_id="io.github.sokryptk.ImmurokTouchsheet",
+        super().__init__(application_id="io.github.sokryptk.ImmurokTouch",
                          flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.agent_mode = agent_mode
         self.command = command
@@ -254,7 +254,7 @@ class Sheet(Gtk.Application):
         self.sheet = sheet
 
         name, gicon, is_term = (None, None, False) if self.agent_mode else active_app()
-        # When the request came through touchsheet-polkit-agent, it left the
+        # When the request came through immurok-touch-agent, it left the
         # polkit message behind: use it to say what is being authorized.
         ctx = None if self.agent_mode or not common else common.read_context()
         ctx_title, ctx_reason = common.friendly(ctx["message"]) if ctx else (None, None)

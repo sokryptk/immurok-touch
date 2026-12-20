@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """
-touchsheet-polkit-agent - a polkit authentication agent that stays out of
+immurok-touch-agent - a polkit authentication agent that stays out of
 the way of immurok.
 
 Stock agents (hyprpolkitagent, polkit-gnome, ...) open a password window the
@@ -9,7 +9,7 @@ fingerprint. This agent shows nothing until PAM actually asks for a
 password - i.e. only when the fingerprint failed, timed out or was
 cancelled - and then shows a password sheet styled like the fingerprint one.
 
-It also writes the request's message to $XDG_RUNTIME_DIR/touchsheet-context.json
+It also writes the request's message to $XDG_RUNTIME_DIR/immurok-touch-context.json
 so the fingerprint sheet can say what is being authorized.
 
 Unofficial; not affiliated with immurok.
@@ -19,14 +19,14 @@ import os
 import sys
 
 LAYER_LIB = "/usr/lib/libgtk4-layer-shell.so"
-if os.environ.get("TOUCHSHEET_PRELOADED") != "1" and os.path.exists(LAYER_LIB):
+if os.environ.get("IMMUROK_TOUCH_PRELOADED") != "1" and os.path.exists(LAYER_LIB):
     env = dict(os.environ)
-    env["TOUCHSHEET_PRELOADED"] = "1"
+    env["IMMUROK_TOUCH_PRELOADED"] = "1"
     env["LD_PRELOAD"] = (LAYER_LIB + " " + env.get("LD_PRELOAD", "")).strip()
     os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], env)
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import touchsheet_common as common
+import immurok_touch_common as common
 
 import gi
 
@@ -42,10 +42,10 @@ try:
 except Exception:
     LayerShell = None
 
-OBJECT_PATH = "/io/github/sokryptk/Touchsheet/AuthenticationAgent"
+OBJECT_PATH = "/io/github/sokryptk/ImmurokTouch/AuthenticationAgent"
 
 CSS = b"""
-window.touchsheet { background: transparent; }
+window.immurok-touch { background: transparent; }
 .sheet {
   margin: 36px;
   padding: 26px 24px 18px 24px;
@@ -86,12 +86,12 @@ button.sheet-button:disabled { opacity: 0.5; }
 """
 
 
-DEBUG = bool(os.environ.get("TOUCHSHEET_DEBUG"))
+DEBUG = bool(os.environ.get("IMMUROK_TOUCH_DEBUG"))
 
 
 def log(*a):
     if DEBUG:
-        print("touchsheet:", *a, file=sys.stderr, flush=True)
+        print("immurok-touch:", *a, file=sys.stderr, flush=True)
 
 
 class PasswordSheet:
@@ -110,12 +110,12 @@ class PasswordSheet:
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(), self.backdrop, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
         win = Gtk.Window(application=app, title="Authentication")
-        win.add_css_class("touchsheet")
+        win.add_css_class("immurok-touch")
         win.set_decorated(False)
         win.set_resizable(False)
         if LayerShell and LayerShell.is_supported():
             LayerShell.init_for_window(win)
-            LayerShell.set_namespace(win, "touchsheet-password")
+            LayerShell.set_namespace(win, "immurok-touch-password")
             LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
             LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
             LayerShell.set_exclusive_zone(win, -1)
@@ -335,7 +335,7 @@ class App(Gtk.Application):
     """
 
     def __init__(self):
-        super().__init__(application_id="io.github.sokryptk.TouchsheetPolkitAgent",
+        super().__init__(application_id="io.github.sokryptk.ImmurokTouchAgent",
                          flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.requests = {}
 
@@ -350,7 +350,7 @@ class App(Gtk.Application):
         node = Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
         self.reg_id = bus.register_object(OBJECT_PATH, node.interfaces[0], self.on_call, None, None)
 
-        proc = os.environ.get("TOUCHSHEET_PROCESS")  # testing: agent for one process only
+        proc = os.environ.get("IMMUROK_TOUCH_PROCESS")  # testing: agent for one process only
         if proc:
             subject = ("unix-process", {"pid": GLib.Variant("u", int(proc)),
                                         "start-time": GLib.Variant("t", proc_start_time(int(proc))),
@@ -366,9 +366,9 @@ class App(Gtk.Application):
                           GLib.Variant("((sa{sv})ss)", (subject, locale, OBJECT_PATH)),
                           None, Gio.DBusCallFlags.NONE, -1, None)
         except GLib.Error as e:
-            print(f"touchsheet-polkit-agent: could not register: {e.message}", file=sys.stderr)
+            print(f"immurok-touch-agent: could not register: {e.message}", file=sys.stderr)
             sys.exit(1)
-        print("touchsheet-polkit-agent: registered", file=sys.stderr, flush=True)
+        print("immurok-touch-agent: registered", file=sys.stderr, flush=True)
         self.hold()  # stay alive with no windows
 
     def on_call(self, conn, sender, path, iface, method, params, invocation):

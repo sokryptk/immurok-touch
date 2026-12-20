@@ -1,4 +1,4 @@
-"""Shared bits for the immurok-touchsheet fingerprint and password sheets.
+"""Shared bits for the immurok-touch fingerprint and password sheets.
 
 Kept free of GTK imports so the screen capture can start before GTK loads.
 """
@@ -10,7 +10,7 @@ import subprocess
 import time
 
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-CONTEXT_FILE = os.path.join(RUNTIME, "touchsheet-context.json")
+CONTEXT_FILE = os.path.join(RUNTIME, "immurok-touch-context.json")
 
 
 def start_capture():
@@ -45,7 +45,7 @@ def build_backdrop(capture, monitor, tag):
         im = im.reduce(max(1, im.width // 640))            # ~640 px wide
         im = im.filter(ImageFilter.GaussianBlur(7))
         im = ImageEnhance.Color(im).enhance(1.5)           # macOS-style vibrancy
-        path = os.path.join(RUNTIME, f"touchsheet-{tag}-{os.getpid()}.png")
+        path = os.path.join(RUNTIME, f"immurok-touch-{tag}-{os.getpid()}.png")
         im.save(path, compress_level=1)
         scale = float(monitor.get("scale") or 1)
         lw, lh = round(monitor["width"] / scale), round(monitor["height"] / scale)

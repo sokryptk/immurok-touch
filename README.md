@@ -32,7 +32,8 @@ Needs immurok paired with its sudo/polkit PAM hooks installed (`immurok-cli sett
 ```sh
 systemctl --user is-active immurok-touch-agent immurok-session-agent   # both: active
 
-pkexec true && echo ok          # fingerprint sheet only, no password window → touch → ok
+pkexec true && echo ok          # sheet only, no password window → touch → tick → ok
+pkexec true && echo ok          # wrong finger → red buzz "Try again" → right finger → tick
 pkexec true && echo ok          # Cancel the sheet → password sheet → wrong pw shakes, right pw → ok
 pkexec true; echo $?            # Cancel both sheets → non-zero, nothing left on screen
 sudo -k && sudo true            # sheet via PAM (sudo's fallback stays in the terminal)

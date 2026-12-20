@@ -45,6 +45,12 @@ def build_backdrop(capture, monitor, tag):
         im = im.reduce(max(1, im.width // 640))            # ~640 px wide
         im = im.filter(ImageFilter.GaussianBlur(7))
         im = ImageEnhance.Color(im).enhance(1.5)           # macOS-style vibrancy
+        # Darken more over bright content so white text stays readable.
+        cw, ch = im.size
+        centre = im.crop((cw // 3, ch // 3, 2 * cw // 3, 2 * ch // 3)).convert("L")
+        lum = sum(centre.getdata()) / (centre.width * centre.height * 255)
+        top = 0.30 + 0.50 * lum
+        bottom = min(0.92, top + 0.10)
         path = os.path.join(RUNTIME, f"immurok-touch-{tag}-{os.getpid()}.png")
         im.save(path, compress_level=1)
         scale = float(monitor.get("scale") or 1)
@@ -52,7 +58,7 @@ def build_backdrop(capture, monitor, tag):
         css = f"""
 .sheet {{
   background-color: transparent;
-  background-image: linear-gradient(rgba(24, 24, 28, 0.30), rgba(24, 24, 28, 0.42)),
+  background-image: linear-gradient(rgba(24, 24, 28, {top:.2f}), rgba(24, 24, 28, {bottom:.2f})),
                     url("file://{path}");
   background-size: auto, {lw}px {lh}px;
   background-position: center, center;

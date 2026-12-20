@@ -362,7 +362,19 @@ class Sheet(Gtk.Application):
         if common:
             self.seen = self.wall0
             GLib.timeout_add(80, self.poll_events)
-        # 2. pam_immurok logs "Approved for user X" (covers sudo, which has no agent).
+        # 2. The daemon's log stream reports rejected fingers for every service
+        #    (sudo included): "AUTH: mismatch (N left)", "AUTH error: ..." when
+        #    attempts run out. It replays a backlog first, so skip old lines.
+        self.daemon_log = None
+        self.dl_buf = b""
+        try:
+            self.daemon_log = subprocess.Popen(["immurok-cli", "logs"], stdout=subprocess.PIPE,
+                                               stderr=subprocess.DEVNULL)
+            GLib.io_add_watch(self.daemon_log.stdout.fileno(), GLib.PRIORITY_DEFAULT,
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_daemon_log)
+        except Exception:
+            self.daemon_log = None
+        # 3. pam_immurok logs "Approved for user X" to the journal on success.
         try:
             import getpass
             self.journal = subprocess.Popen(
@@ -373,6 +385,29 @@ class Sheet(Gtk.Application):
                               GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_journal)
         except Exception:
             self.journal = None
+
+    def on_daemon_log(self, fd, cond):
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return False
+        self.dl_buf += chunk
+        *lines, self.dl_buf = self.dl_buf.split(b"\n")
+        for raw in lines:
+            line = raw.decode(errors="replace")
+            if os.environ.get("IMMUROK_TOUCH_DEBUG"):
+                print("daemon-log:", line, file=sys.stderr, flush=True)
+            ts = line.split(" ", 1)[0]
+            try:
+                from datetime import datetime
+                if datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() < self.wall0 - 0.5:
+                    continue          # backlog from before this sheet opened
+            except ValueError:
+                continue
+            if "AUTH: mismatch" in line:
+                self.on_result("retry")
+            elif "AUTH error" in line or "AUTH denied" in line:
+                self.on_result("denied")
+        return True
 
     def on_journal(self, fd, cond):
         line = os.read(fd, 4096)
@@ -543,11 +578,12 @@ class Sheet(Gtk.Application):
             return
         self.closing = True
         self.exit_code = code
-        if self.journal:
-            try:
-                self.journal.terminate()
-            except Exception:
-                pass
+        for proc in (self.journal, getattr(self, "daemon_log", None)):
+            if proc:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         self.sheet.add_css_class("leaving")
         GLib.timeout_add(170, self.quit)
 

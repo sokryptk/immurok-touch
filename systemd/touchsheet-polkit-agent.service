@@ -1,0 +1,14 @@
+[Unit]
+Description=immurok-touchsheet polkit agent (fingerprint first, password only as fallback)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/immurok-touchsheet/touchsheet-polkit-agent
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,405 @@
+#!/usr/bin/python3
+"""
+touchsheet-polkit-agent - a polkit authentication agent that stays out of
+the way of immurok.
+
+Stock agents (hyprpolkitagent, polkit-gnome, ...) open a password window the
+moment a request arrives, even though pam_immurok answers first with a
+fingerprint. This agent shows nothing until PAM actually asks for a
+password - i.e. only when the fingerprint failed, timed out or was
+cancelled - and then shows a password sheet styled like the fingerprint one.
+
+It also writes the request's message to $XDG_RUNTIME_DIR/touchsheet-context.json
+so the fingerprint sheet can say what is being authorized.
+
+Unofficial; not affiliated with immurok.
+"""
+
+import os
+import sys
+
+LAYER_LIB = "/usr/lib/libgtk4-layer-shell.so"
+if os.environ.get("TOUCHSHEET_PRELOADED") != "1" and os.path.exists(LAYER_LIB):
+    env = dict(os.environ)
+    env["TOUCHSHEET_PRELOADED"] = "1"
+    env["LD_PRELOAD"] = (LAYER_LIB + " " + env.get("LD_PRELOAD", "")).strip()
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], env)
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import touchsheet_common as common
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Polkit", "1.0")
+gi.require_version("PolkitAgent", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Polkit, PolkitAgent
+
+try:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LayerShell
+except Exception:
+    LayerShell = None
+
+OBJECT_PATH = "/io/github/sokryptk/Touchsheet/AuthenticationAgent"
+
+CSS = b"""
+window.touchsheet { background: transparent; }
+.sheet {
+  margin: 36px;
+  padding: 26px 24px 18px 24px;
+  border-radius: 22px;
+  background-color: rgba(30, 30, 34, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.38), 0 2px 8px rgba(0, 0, 0, 0.22),
+              inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  font-family: "SF Pro Text", "SF Pro", "Inter", sans-serif;
+  color: #f5f5f7;
+  animation: sheet-in 260ms cubic-bezier(0.2, 0.9, 0.25, 1.05);
+}
+@keyframes sheet-in { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: scale(1); } }
+@keyframes shake {
+  0% { transform: translateX(0); } 20% { transform: translateX(-9px); }
+  40% { transform: translateX(8px); } 60% { transform: translateX(-6px); }
+  80% { transform: translateX(4px); } 100% { transform: translateX(0); }
+}
+.sheet.shake { animation: shake 360ms ease-out; }
+.title { font-family: "SF Pro Display", "SF Pro", sans-serif; font-size: 17px; font-weight: 650; letter-spacing: -0.2px; }
+.reason { font-size: 13px; color: rgba(245, 245, 247, 0.72); }
+.error { font-size: 12px; color: #ff6961; }
+entry.pw {
+  min-height: 34px; border-radius: 9px; padding: 0 10px; font-size: 13px;
+  color: #f5f5f7; background-color: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: none; outline: none;
+}
+entry.pw:focus-within { border-color: rgba(10, 132, 255, 0.9); box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.28); }
+button.sheet-button {
+  min-height: 30px; border-radius: 9px; padding: 0 14px; font-size: 13px; font-weight: 500;
+  color: #f5f5f7; background-image: none; background-color: rgba(255, 255, 255, 0.11);
+  border: none; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+button.sheet-button:hover { background-color: rgba(255, 255, 255, 0.16); }
+button.sheet-button.default { background-color: #0a84ff; }
+button.sheet-button.default:hover { background-color: #2a95ff; }
+button.sheet-button:disabled { opacity: 0.5; }
+"""
+
+
+DEBUG = bool(os.environ.get("TOUCHSHEET_DEBUG"))
+
+
+def log(*a):
+    if DEBUG:
+        print("touchsheet:", *a, file=sys.stderr, flush=True)
+
+
+class PasswordSheet:
+    """One password prompt for a polkit request."""
+
+    def __init__(self, app, title, reason, icon_name, on_submit, on_cancel):
+        self.on_submit, self.on_cancel = on_submit, on_cancel
+        self.backdrop = None
+        self.backdrop_path = None
+        cap, mon = common.start_capture()
+        bd = common.build_backdrop(cap, mon, "pw")
+        if bd:
+            css, self.backdrop_path = bd
+            self.backdrop = Gtk.CssProvider()
+            self.backdrop.load_from_data(css)
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), self.backdrop, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+        win = Gtk.Window(application=app, title="Authentication")
+        win.add_css_class("touchsheet")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        if LayerShell and LayerShell.is_supported():
+            LayerShell.init_for_window(win)
+            LayerShell.set_namespace(win, "touchsheet-password")
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+            LayerShell.set_exclusive_zone(win, -1)
+        self.win = win
+
+        sheet = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sheet.add_css_class("sheet")
+        sheet.set_size_request(340, -1)
+        self.sheet = sheet
+
+        icon = Gtk.Image.new_from_icon_name(icon_name or "dialog-password-symbolic")
+        icon.set_pixel_size(52)
+        icon.set_margin_bottom(10)
+        sheet.append(icon)
+
+        t = Gtk.Label(label=title)
+        t.add_css_class("title")
+        t.set_ellipsize(Pango.EllipsizeMode.END)
+        sheet.append(t)
+
+        r = Gtk.Label(label=reason)
+        r.add_css_class("reason")
+        r.set_wrap(True)
+        r.set_justify(Gtk.Justification.CENTER)
+        r.set_max_width_chars(36)
+        r.set_margin_top(3)
+        sheet.append(r)
+
+        self.entry = Gtk.PasswordEntry()
+        self.entry.add_css_class("pw")
+        self.entry.set_show_peek_icon(True)
+        self.entry.set_property("placeholder-text", "Password")
+        self.entry.set_margin_top(18)
+        self.entry.connect("activate", lambda *_: self.submit())
+        sheet.append(self.entry)
+
+        self.err = Gtk.Label(label="")
+        self.err.add_css_class("error")
+        self.err.set_margin_top(6)
+        self.err.set_visible(False)
+        sheet.append(self.err)
+
+        row = Gtk.Box(spacing=8, homogeneous=True)
+        row.set_margin_top(16)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.add_css_class("sheet-button")
+        cancel.connect("clicked", lambda *_: self.cancel())
+        self.ok = Gtk.Button(label="Authenticate")
+        self.ok.add_css_class("sheet-button")
+        self.ok.add_css_class("default")
+        self.ok.connect("clicked", lambda *_: self.submit())
+        row.append(cancel)
+        row.append(self.ok)
+        sheet.append(row)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._key)
+        win.add_controller(keys)
+        win.set_child(sheet)
+        win.present()
+        self.entry.grab_focus()
+
+    def _key(self, _c, keyval, *_):
+        if keyval == Gdk.KEY_Escape:
+            self.cancel()
+            return True
+        return False
+
+    def submit(self):
+        pw = self.entry.get_text()
+        if not pw:
+            return
+        self.entry.set_sensitive(False)
+        self.ok.set_sensitive(False)
+        self.on_submit(pw)
+
+    def cancel(self):
+        self.on_cancel()
+
+    def ask_again(self, error=None):
+        self.entry.set_text("")
+        self.entry.set_sensitive(True)
+        self.ok.set_sensitive(True)
+        if error:
+            self.err.set_label(error)
+            self.err.set_visible(True)
+            self.sheet.remove_css_class("shake")
+            GLib.idle_add(lambda: self.sheet.add_css_class("shake"))
+        self.entry.grab_focus()
+
+    def close(self):
+        self.win.destroy()
+        if self.backdrop:
+            Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), self.backdrop)
+        if self.backdrop_path:
+            try:
+                os.unlink(self.backdrop_path)
+            except OSError:
+                pass
+
+
+class Request:
+    """One polkit request: PAM session(s) plus an optional password sheet."""
+
+    def __init__(self, app, message, icon_name, identity, cookie, invocation):
+        self.app, self.message, self.icon_name = app, message, icon_name
+        self.identity, self.cookie, self.invocation = identity, cookie, invocation
+        self.sheet = None
+        self.session = None
+        self.done = False
+        self.cancelled = False
+        self.pending_error = None
+        common.write_context(message, icon_name)
+        self.start()
+
+    def start(self):
+        log("session start")
+        s = PolkitAgent.Session.new(self.identity, self.cookie)
+        s.connect("request", self.on_request)
+        s.connect("show-error", lambda _s, text: self.set_error(text))
+        s.connect("show-info", lambda *_: None)
+        s.connect("completed", self.on_completed)
+        self.session = s
+        s.initiate()
+
+    def set_error(self, text):
+        self.pending_error = text
+
+    def on_request(self, session, prompt, echo_on):
+        log("request", repr(prompt), echo_on)
+        # PAM wants typed input: the fingerprint didn't do it. Show the sheet now.
+        if self.sheet is None:
+            title, reason = common.friendly(self.message)
+            self.sheet = PasswordSheet(self.app, title or "Authentication required",
+                                       reason, self.icon_name, self.respond, self.user_cancel)
+            if self.pending_error:
+                self.sheet.ask_again(self.pending_error)
+        else:
+            self.sheet.ask_again(self.pending_error or "Incorrect password. Try again.")
+        self.pending_error = None
+
+    def respond(self, pw):
+        if self.session:
+            self.session.response(pw)
+
+    def on_completed(self, session, gained):
+        log("completed", gained, "cancelled" if self.cancelled else "")
+        if self.done or session is not self.session:
+            return
+        if gained:
+            self.finish()
+        elif self.cancelled:
+            self.finish(cancelled=True)
+        elif self.sheet is not None:
+            # Wrong password: run PAM again, keep the sheet and show the error.
+            self.pending_error = "Incorrect password. Try again."
+            GLib.idle_add(lambda: (self.done or self.start(), False)[1])
+        else:
+            self.finish(cancelled=True)
+
+    def user_cancel(self):
+        self.cancel()
+
+    def cancel(self):
+        if self.done:
+            return
+        self.cancelled = True
+        if self.session:
+            self.session.cancel()
+        self.finish(cancelled=True)
+
+    def finish(self, cancelled=False):
+        if self.done:
+            return
+        self.done = True
+        if self.sheet:
+            self.sheet.close()
+        common.clear_context()
+        if cancelled:
+            self.invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Cancelled",
+                                              "Authentication was cancelled")
+        else:
+            self.invocation.return_value(None)
+        self.app.requests.pop(self.cookie, None)
+        self.app.release()
+
+
+AGENT_XML = """
+<node>
+  <interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+    <method name="BeginAuthentication">
+      <arg type="s" name="action_id" direction="in"/>
+      <arg type="s" name="message" direction="in"/>
+      <arg type="s" name="icon_name" direction="in"/>
+      <arg type="a{ss}" name="details" direction="in"/>
+      <arg type="s" name="cookie" direction="in"/>
+      <arg type="a(sa{sv})" name="identities" direction="in"/>
+    </method>
+    <method name="CancelAuthentication">
+      <arg type="s" name="cookie" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+def proc_start_time(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[19])
+
+
+class App(Gtk.Application):
+    """Implements polkit's AuthenticationAgent D-Bus interface directly.
+
+    (PolkitAgent.Listener can't be subclassed from Python: PyGObject drops the
+    user_data of its async callback and libpolkit-agent segfaults.)
+    """
+
+    def __init__(self):
+        super().__init__(application_id="io.github.sokryptk.TouchsheetPolkitAgent",
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.requests = {}
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        p = Gtk.CssProvider()
+        p.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+
+        bus = self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)  # keep a ref or the connection closes
+        node = Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
+        self.reg_id = bus.register_object(OBJECT_PATH, node.interfaces[0], self.on_call, None, None)
+
+        proc = os.environ.get("TOUCHSHEET_PROCESS")  # testing: agent for one process only
+        if proc:
+            subject = ("unix-process", {"pid": GLib.Variant("u", int(proc)),
+                                        "start-time": GLib.Variant("t", proc_start_time(int(proc))),
+                                        "uid": GLib.Variant("i", os.getuid())})
+        else:
+            s = Polkit.UnixSession.new_for_process_sync(os.getpid(), None)
+            sid = s.get_session_id() if s else os.environ.get("XDG_SESSION_ID", "")
+            subject = ("unix-session", {"session-id": GLib.Variant("s", sid)})
+        locale = os.environ.get("LANG", "en_US.UTF-8")
+        try:
+            bus.call_sync("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
+                          "org.freedesktop.PolicyKit1.Authority", "RegisterAuthenticationAgent",
+                          GLib.Variant("((sa{sv})ss)", (subject, locale, OBJECT_PATH)),
+                          None, Gio.DBusCallFlags.NONE, -1, None)
+        except GLib.Error as e:
+            print(f"touchsheet-polkit-agent: could not register: {e.message}", file=sys.stderr)
+            sys.exit(1)
+        print("touchsheet-polkit-agent: registered", file=sys.stderr, flush=True)
+        self.hold()  # stay alive with no windows
+
+    def on_call(self, conn, sender, path, iface, method, params, invocation):
+        log("dbus call", sender, method)
+        if sender != "org.freedesktop.PolicyKit1" and not sender.startswith(":"):
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "no")
+            return
+        if method == "BeginAuthentication":
+            action_id, message, icon_name, _details, cookie, identities = params.unpack()
+            log("begin", action_id, repr(message))
+            uid = os.getuid()
+            uids = [int(d.get("uid", -1)) for kind, d in identities if kind == "unix-user"]
+            pick = uid if uid in uids else (uids[0] if uids else None)
+            if pick is None:
+                invocation.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed",
+                                             "No usable identity")
+                return
+            self.hold()
+            self.requests[cookie] = Request(self, message, icon_name,
+                                            Polkit.UnixUser.new(pick), cookie, invocation)
+        elif method == "CancelAuthentication":
+            (cookie,) = params.unpack()
+            log("cancel", cookie)
+            req = self.requests.get(cookie)
+            if req:
+                req.cancel()
+            invocation.return_value(None)
+
+    def do_activate(self):
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(App().run([]))

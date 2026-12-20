@@ -1,0 +1,435 @@
+#!/usr/bin/python3
+"""
+immurok-touchsheet - drop-in replacement for /usr/bin/immurok-auth-dialog
+with a macOS Touch ID-style sheet. The immurok session agent launches the
+dialog that sits next to its own executable, so install.sh runs a copy of
+the agent from the same folder as this file.
+
+Unofficial; not affiliated with immurok.
+
+Contract kept from the original:
+  no args                         -> PAM fingerprint prompt
+  --agent --command STR --timeout -> imk agent approval with countdown
+  SIGTERM from the daemon         -> close, exit 0
+  Cancel / Esc                    -> exit 1 (daemon treats as REJECT)
+
+If anything here fails to load, it hands over to the stock dialog so
+authentication never breaks.
+"""
+
+import os
+import sys
+
+STOCK = "/usr/bin/immurok-auth-dialog"
+LAYER_LIB = "/usr/lib/libgtk4-layer-shell.so"
+
+def _fallback():
+    import traceback
+    try:
+        with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "touchsheet.log"), "a") as f:
+            f.write(traceback.format_exc() + "\n")
+    except Exception:
+        pass
+    os.execv(STOCK, [STOCK, *sys.argv[1:]])
+
+
+# gtk4-layer-shell must be loaded before libwayland-client; re-exec once with
+# it preloaded. execve keeps our PID, so the daemon's SIGTERM still reaches us.
+if os.environ.get("IMMUROK_TOUCHSHEET_PRELOADED") != "1" and os.path.exists(LAYER_LIB):
+    env = dict(os.environ)
+    env["IMMUROK_TOUCHSHEET_PRELOADED"] = "1"
+    env["LD_PRELOAD"] = (LAYER_LIB + " " + env.get("LD_PRELOAD", "")).strip()
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], env)
+
+# Grab the screen behind the sheet as early as possible (runs in parallel with
+# the GTK import); it becomes the blurred backdrop. ~0.1 s at 4K.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import touchsheet_common as common
+    _CAPTURE, _MONITOR = common.start_capture()
+except Exception:
+    common, _CAPTURE, _MONITOR = None, None, None
+
+try:
+    import argparse
+    import json
+    import math
+    import signal
+    import subprocess
+    import time
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    from gi.repository import Gtk4LayerShell as LayerShell
+except Exception:
+    _fallback()
+
+
+CSS = b"""
+window.immurok-sheet { background: transparent; }
+
+.sheet {
+  margin: 36px;
+  padding: 26px 24px 18px 24px;
+  border-radius: 22px;
+  background-color: rgba(30, 30, 34, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.38),
+              0 2px 8px rgba(0, 0, 0, 0.22),
+              inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  font-family: "SF Pro Text", "SF Pro", sans-serif;
+  color: #f5f5f7;
+  animation: sheet-in 260ms cubic-bezier(0.2, 0.9, 0.25, 1.05);
+}
+.sheet.leaving {
+  opacity: 0;
+  transition: opacity 160ms ease-in;
+}
+@keyframes sheet-in {
+  from { opacity: 0; transform: scale(0.94); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+.app-name {
+  font-family: "SF Pro Display", "SF Pro", sans-serif;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.2px;
+}
+.reason {
+  font-size: 13px;
+  color: rgba(245, 245, 247, 0.72);
+}
+.hint {
+  font-size: 12px;
+  color: rgba(245, 245, 247, 0.5);
+}
+.hint.ok { color: #30d158; }
+
+.command {
+  font-family: "SF Mono", "JetBrains Mono", monospace;
+  font-size: 12px;
+  color: rgba(245, 245, 247, 0.88);
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+  padding: 9px 12px;
+}
+
+button.sheet-button {
+  min-height: 30px;
+  border-radius: 9px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #f5f5f7;
+  background-image: none;
+  background-color: rgba(255, 255, 255, 0.11);
+  border: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: background-color 120ms ease;
+}
+button.sheet-button:hover  { background-color: rgba(255, 255, 255, 0.16); }
+button.sheet-button:active { background-color: rgba(255, 255, 255, 0.08); }
+button.sheet-button:focus-visible { outline: 2px solid rgba(10, 132, 255, 0.8); outline-offset: 1px; }
+"""
+
+TERMINALS = {"kitty", "foot", "alacritty", "com.mitchellh.ghostty", "ghostty",
+             "org.wezfurlong.wezterm", "wezterm", "konsole", "org.gnome.console",
+             "gnome-terminal-server", "xterm"}
+
+
+def active_app():
+    """(name, Gio.Icon|None, is_terminal) for the window that most likely asked."""
+    # Most recently focused window that isn't an auth prompt itself
+    # (hyprpolkitagent's password window grabs focus during polkit requests).
+    skip = ("polkit", "immurok", "pinentry")
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True,
+                             text=True, timeout=0.6).stdout
+        clients = sorted(json.loads(out or "[]"), key=lambda c: c.get("focusHistoryID", 1 << 30))
+        cls = next((c.get("class") or "" for c in clients
+                    if c.get("focusHistoryID", -1) >= 0 and c.get("class")
+                    and not any(k in c["class"].lower() for k in skip)), "").strip()
+    except Exception:
+        cls = ""
+    if not cls:
+        return None, None, False
+    info = None
+    for cand in (cls, cls.lower()):
+        try:
+            info = Gio.DesktopAppInfo.new(cand + ".desktop")
+        except TypeError:
+            info = None
+        if info:
+            break
+    if not info:
+        low = cls.lower()
+        for app in Gio.AppInfo.get_all():
+            if not isinstance(app, Gio.DesktopAppInfo):
+                continue
+            wm = (app.get_startup_wm_class() or "").lower()
+            stem = (app.get_id() or "").removesuffix(".desktop").lower()
+            if low in (wm, stem) or stem.endswith("." + low):
+                info = app
+                break
+    name = info.get_name() if info else cls
+    icon = info.get_icon() if info else None
+    return name, icon, cls.lower() in TERMINALS
+
+
+# Fingerprint glyph: nested arches (an inverted U per ridge), the way the
+# Touch ID mark is drawn. Units: glyph box is -1..1 on both axes.
+# Each ridge: radius of the top arc, left leg length, right leg length,
+# plus optional gaps (as fractions 0..1 along the stroke).
+RIDGES = [
+    (0.13, 0.22, 0.42, []),
+    (0.30, 0.55, 0.30, [(0.62, 0.70)]),
+    (0.47, 0.70, 0.62, [(0.18, 0.24)]),
+    (0.64, 0.42, 0.72, [(0.80, 0.86)]),
+    (0.81, 0.18, 0.40, [(0.44, 0.52)]),
+]
+ARCH_CY = -0.12   # centre of the top arcs
+
+
+def ridge_points(r, left, right, n=90):
+    """Polyline for one ridge: up the left leg, over the top arc, down the right."""
+    pts = []
+    for i in range(12):
+        pts.append((-r, ARCH_CY + left * (1 - i / 12)))
+    for i in range(n + 1):
+        a = math.pi + math.pi * i / n
+        pts.append((r * math.cos(a), ARCH_CY + r * math.sin(a)))
+    for i in range(1, 13):
+        pts.append((r, ARCH_CY + right * i / 12))
+    return pts
+
+
+class Sheet(Gtk.Application):
+    def __init__(self, agent_mode, command, timeout):
+        super().__init__(application_id="io.github.sokryptk.ImmurokTouchsheet",
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.agent_mode = agent_mode
+        self.command = command
+        self.timeout = max(1, timeout)
+        self.t0 = time.monotonic()
+        self.closing = False
+        self.exit_code = 0
+
+    # ---------- UI ----------
+    def do_activate(self):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.backdrop_path = None
+        backdrop = common.build_backdrop(_CAPTURE, _MONITOR, "fp") if common else None
+        if backdrop:
+            css, self.backdrop_path = backdrop
+            bp = Gtk.CssProvider()
+            bp.load_from_data(css)
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), bp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+
+        win = Gtk.ApplicationWindow(application=self, title="immurok")
+        win.add_css_class("immurok-sheet")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        self.win = win
+
+        if LayerShell.is_supported():
+            LayerShell.init_for_window(win)
+            LayerShell.set_namespace(win, "immurok-auth")
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            LayerShell.set_exclusive_zone(win, -1)
+
+        sheet = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        sheet.add_css_class("sheet")
+        sheet.set_size_request(320 if not self.agent_mode else 400, -1)
+        self.sheet = sheet
+
+        name, gicon, is_term = (None, None, False) if self.agent_mode else active_app()
+        # When the request came through touchsheet-polkit-agent, it left the
+        # polkit message behind: use it to say what is being authorized.
+        ctx = None if self.agent_mode or not common else common.read_context()
+        ctx_title, ctx_reason = common.friendly(ctx["message"]) if ctx else (None, None)
+
+        # App icon (or the agent's terminal) on top, like macOS.
+        if gicon is not None:
+            img = Gtk.Image.new_from_gicon(gicon)
+            img.set_pixel_size(56)
+            img.set_margin_bottom(10)
+            sheet.append(img)
+
+        if self.agent_mode:
+            title, reason = "Agent wants to run a command", "Touch immurok to approve this command."
+        elif ctx_title:
+            title, reason = ctx_title, ctx_reason
+        elif ctx_reason:
+            title, reason = (name or "Authentication required"), ctx_reason
+        elif is_term:
+            title, reason = (name or "Terminal"), "wants to make changes."
+        elif name and name.lower().startswith("1password"):
+            title, reason = "1Password", "wants to use one of your keys."
+        elif name:
+            title, reason = name, "is requesting your approval."
+        else:
+            title, reason = "Authentication required", "An app is requesting your approval."
+
+        t = Gtk.Label(label=title)
+        t.add_css_class("app-name")
+        t.set_ellipsize(Pango.EllipsizeMode.END)
+        t.set_max_width_chars(30)
+        sheet.append(t)
+
+        r = Gtk.Label(label=reason)
+        r.add_css_class("reason")
+        r.set_wrap(True)
+        r.set_justify(Gtk.Justification.CENTER)
+        r.set_max_width_chars(34)
+        r.set_margin_top(3)
+        sheet.append(r)
+
+        if self.agent_mode and self.command:
+            cmd = " ".join(self.command.split())
+            if len(cmd) > 300:
+                cmd = cmd[:300] + "…"
+            c = Gtk.Label(label=cmd)
+            c.add_css_class("command")
+            c.set_wrap(True)
+            c.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            c.set_lines(5)
+            c.set_ellipsize(Pango.EllipsizeMode.END)
+            c.set_xalign(0)
+            c.set_selectable(True)
+            c.set_margin_top(14)
+            sheet.append(c)
+
+        glyph = Gtk.DrawingArea()
+        glyph.set_content_width(76)
+        glyph.set_content_height(76)
+        glyph.set_halign(Gtk.Align.CENTER)
+        glyph.set_margin_top(20)
+        glyph.set_margin_bottom(12)
+        glyph.set_draw_func(self.draw_glyph)
+        glyph.add_tick_callback(lambda w, _c: (w.queue_draw(), True)[1])
+        sheet.append(glyph)
+
+        self.hint = Gtk.Label(label="Touch immurok to continue")
+        self.hint.add_css_class("hint")
+        sheet.append(self.hint)
+
+        btn = Gtk.Button(label="Cancel")
+        btn.add_css_class("sheet-button")
+        btn.set_hexpand(True)
+        btn.set_margin_top(18)
+        btn.connect("clicked", lambda *_: self.cancel())
+        sheet.append(btn)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+
+        win.set_child(sheet)
+        win.present()
+
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.on_term)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self.on_term)
+
+    def draw_glyph(self, area, cr, w, h):
+        s = min(w, h)
+        t = time.monotonic() - self.t0
+        cx, cy = w / 2, h / 2
+        R = s * 0.5
+
+        # Countdown ring (agent mode only - the daemon tells us its timeout).
+        if self.agent_mode:
+            frac = max(0.0, 1 - (t / self.timeout))
+            cr.set_line_width(2.0)
+            cr.set_source_rgba(1, 1, 1, 0.08)
+            cr.arc(cx, cy, R - 1.5, 0, 2 * math.pi)
+            cr.stroke()
+            cr.set_source_rgba(1.0, 0.24, 0.38, 0.9)
+            cr.arc(cx, cy, R - 1.5, -math.pi / 2, -math.pi / 2 + 2 * math.pi * frac)
+            cr.stroke()
+            R *= 0.62
+        else:
+            R *= 0.86
+
+        # A soft scan band sweeps bottom -> top; ridges brighten as it passes.
+        period = 2.2
+        band = 1.3 - 2.6 * ((t % period) / period)
+        cr.set_line_width(max(1.8, s * 0.034))
+        cr.set_line_cap(1)   # ROUND
+        cr.set_line_join(1)  # ROUND
+        for r, left, right, gaps in RIDGES:
+            pts = ridge_points(r, left, right)
+            n = len(pts) - 1
+            for i in range(n):
+                f = i / n
+                if any(g0 <= f <= g1 for g0, g1 in gaps):
+                    continue
+                (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+                my = (y0 + y1) / 2
+                lit = math.exp(-((my - band) ** 2) / 0.05)
+                k = (my + 1) / 2  # 0 top .. 1 bottom
+                # Touch ID pink at the top easing to coral at the bottom.
+                rr, gg, bb = 1.0, 0.20 + 0.20 * k, 0.36 - 0.10 * k
+                cr.set_source_rgba(rr, min(1, gg + 0.40 * lit), min(1, bb + 0.35 * lit), 0.78 + 0.22 * lit)
+                cr.move_to(cx + x0 * R, cy + y0 * R)
+                cr.line_to(cx + x1 * R, cy + y1 * R)
+                cr.stroke()
+
+    # ---------- lifecycle ----------
+    def on_key(self, _c, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.cancel()
+            return True
+        return False
+
+    def cancel(self):
+        self.leave(1)
+
+    def on_term(self):
+        self.leave(0)
+        return GLib.SOURCE_REMOVE
+
+    def leave(self, code):
+        if self.closing:
+            return
+        self.closing = True
+        self.exit_code = code
+        self.sheet.add_css_class("leaving")
+        GLib.timeout_add(170, self.quit)
+
+
+def main():
+    p = argparse.ArgumentParser(description="immurok auth sheet")
+    p.add_argument("--agent", action="store_true")
+    p.add_argument("--command", default="")
+    p.add_argument("--timeout", type=int, default=30)
+    a = p.parse_args()
+    app = Sheet(a.agent, a.command, a.timeout)
+    try:
+        app.run([])
+    finally:
+        if getattr(app, "backdrop_path", None):
+            try:
+                os.unlink(app.backdrop_path)
+            except OSError:
+                pass
+    sys.exit(app.exit_code)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        _fallback()

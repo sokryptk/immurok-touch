@@ -35,7 +35,7 @@ command -v hyprctl >/dev/null || warn "hyprctl not found: app names/icons and ba
 # --- files --------------------------------------------------------------------
 say "Installing to $DEST"
 mkdir -p "$DEST" "$UNITS/immurok-session-agent.service.d"
-install -m 755 "$SRC/immurok-auth-dialog" "$SRC/immurok-touch-agent" "$DEST/"
+install -m 755 "$SRC/immurok-auth-dialog" "$SRC/immurok-touch-agent" "$SRC/immurok-touch-sudo" "$DEST/"
 install -m 644 "$SRC/immurok_touch_common.py" "$DEST/"
 install -m 644 "$SRC/systemd/immurok-session-agent.conf" \
   "$UNITS/immurok-session-agent.service.d/immurok-touch.conf"
@@ -43,6 +43,12 @@ install -m 644 "$SRC/systemd/immurok-session-agent.conf" \
 systemctl --user daemon-reload
 say "Restarting immurok-session-agent"
 systemctl --user restart immurok-session-agent.service
+
+# sudo gets no dialog from immurok's daemon; this watcher opens one.
+install -m 644 "$SRC/systemd/immurok-touch-sudo.service" "$UNITS/"
+systemctl --user daemon-reload
+systemctl --user enable immurok-touch-sudo.service
+systemctl --user restart immurok-touch-sudo.service
 
 # --- polkit agent ---------------------------------------------------------------
 if (( POLKIT )); then

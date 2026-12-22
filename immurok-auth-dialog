@@ -10,8 +10,6 @@ Unofficial; not affiliated with immurok.
 Contract kept from the original:
   no args                         -> PAM fingerprint prompt
   --agent --command STR --timeout -> imk agent approval with countdown
-  --reason STR --cancel-pid PID   -> sudo sheet from immurok-touch-sudo;
-                                     Cancel sends SIGINT to PID (= Ctrl+C)
   SIGTERM from the daemon         -> close, exit 0
   Cancel / Esc                    -> exit 1 (daemon treats as REJECT)
 
@@ -220,14 +218,12 @@ def ridge_points(r, left, right, n=90):
 
 
 class Sheet(Gtk.Application):
-    def __init__(self, agent_mode, command, timeout, reason=None, cancel_pid=None):
+    def __init__(self, agent_mode, command, timeout):
         super().__init__(application_id="io.github.sokryptk.ImmurokTouch",
                          flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.agent_mode = agent_mode
         self.command = command
         self.timeout = max(1, timeout)
-        self.reason = reason
-        self.cancel_pid = cancel_pid
         self.t0 = time.monotonic()
         self.closing = False
         self.exit_code = 0
@@ -274,8 +270,6 @@ class Sheet(Gtk.Application):
         # polkit message behind: use it to say what is being authorized.
         ctx = None if self.agent_mode or not common else common.read_context()
         ctx_title, ctx_reason = common.friendly(ctx["message"]) if ctx else (None, None)
-        if self.reason:
-            ctx_title, ctx_reason = None, self.reason
 
         # App icon (or the agent's terminal) on top, like macOS.
         if gicon is not None:
@@ -562,13 +556,6 @@ class Sheet(Gtk.Application):
         return False
 
     def cancel(self):
-        if self.cancel_pid:
-            # sudo: stop the fingerprint wait like Ctrl+C; sudo then asks
-            # for the password in its terminal.
-            try:
-                os.kill(self.cancel_pid, signal.SIGINT)
-            except OSError:
-                pass
         self.leave(1)
 
     def on_term(self):
@@ -606,10 +593,8 @@ def main():
     p.add_argument("--agent", action="store_true")
     p.add_argument("--command", default="")
     p.add_argument("--timeout", type=int, default=30)
-    p.add_argument("--reason")
-    p.add_argument("--cancel-pid", type=int)
     a = p.parse_args()
-    app = Sheet(a.agent, a.command, a.timeout, a.reason, a.cancel_pid)
+    app = Sheet(a.agent, a.command, a.timeout)
     try:
         app.run([])
     finally:

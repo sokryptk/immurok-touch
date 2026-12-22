@@ -7,8 +7,7 @@ UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 if systemctl --user list-unit-files immurok-touch-agent.service >/dev/null 2>&1; then
   systemctl --user disable --now immurok-touch-agent.service 2>/dev/null || true
 fi
-systemctl --user disable --now immurok-touch-sudo.service 2>/dev/null || true
-rm -f "$UNITS/immurok-touch-agent.service" "$UNITS/immurok-touch-sudo.service" "$UNITS/immurok-session-agent.service.d/immurok-touch.conf"
+rm -f "$UNITS/immurok-touch-agent.service" "$UNITS/immurok-session-agent.service.d/immurok-touch.conf"
 rmdir "$UNITS/immurok-session-agent.service.d" 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user restart immurok-session-agent.service || true

@@ -9,7 +9,6 @@ Touch ID–style fingerprint sheet and a fingerprint-first polkit agent for the 
 </p>
 
 - **`immurok-auth-dialog`**: drop-in replacement for immurok's dialog. It shows the requesting app, what's being authorized, an animated glyph and a blurred backdrop. If it fails to load, it execs the stock dialog.
-- **`immurok-touch-sudo`**: immurok only shows a dialog for polkit; sudo just prints "Please verify your fingerprint..." in the terminal. This follows pam_immurok's journal lines and opens the same sheet for sudo, naming the command. Cancel = Ctrl+C (sudo falls back to its password prompt).
 - **`immurok-touch-agent`**: polkit agent that shows nothing until PAM asks for a password, so the fingerprint goes first and the password sheet is only the fallback. Replaces hyprpolkitagent, polkit-gnome and the like.
 
 ## Install
@@ -37,7 +36,7 @@ pkexec true && echo ok          # sheet only, no password window → touch → t
 pkexec true && echo ok          # wrong finger → red buzz "Try again" → right finger → tick
 pkexec true && echo ok          # Cancel the sheet → password sheet → wrong pw shakes, right pw → ok
 pkexec true; echo $?            # Cancel both sheets → non-zero, nothing left on screen
-sudo -k && sudo pacman -Syu     # sheet: "Run pacman -Syu as administrator." → touch → tick
+sudo -k && sudo true            # sheet via PAM (sudo's fallback stays in the terminal)
 imk run --agent -- sudo true    # agent mode: command + countdown ring
 ```
 
@@ -45,7 +44,6 @@ Debug:
 
 ```sh
 journalctl --user -u immurok-touch-agent -e
-journalctl --user -u immurok-touch-sudo -e
 cat $XDG_RUNTIME_DIR/immurok-touch.log      # why the sheet fell back to stock
 systemctl --user stop immurok-touch-agent
 IMMUROK_TOUCH_DEBUG=1 ~/.local/lib/immurok-touch/immurok-touch-agent   # then pkexec true elsewhere
@@ -56,7 +54,6 @@ IMMUROK_TOUCH_DEBUG=1 ~/.local/lib/immurok-touch/immurok-touch-agent   # then pk
 - `immurok-session-agent` launches the dialog that sits **next to its own executable**, not the one on `$PATH`. The drop-in runs a fresh copy of the agent from `~/.local/lib/immurok-touch/` (re-copied on every start, so immurok upgrades are picked up).
 - Dialog contract is unchanged: no args = PAM prompt; `--agent --command --timeout` = imk; SIGTERM = done; exit 1 = reject.
 - Hyprland won't blur these layer surfaces, so the sheet grabs the monitor with `grim` and blurs it with Pillow. The temp file lives in `$XDG_RUNTIME_DIR` and is deleted on close.
-- For sudo the daemon sends no dialog request, but pam_immurok logs `Auth request: … service=sudo` (with sudo's PID) to the journal. `immurok-touch-sudo` opens the sheet on that and closes it on `Approved`, Ctrl+C, the PAM timeout or sudo exiting. Lock-screen services are skipped.
 - The agent implements polkit's `AuthenticationAgent` D-Bus interface directly. `PolkitAgent.Listener` segfaults under PyGObject, which drops its callback's user_data. PAM runs through `PolkitAgent.Session`. The polkit message is passed to the sheet via `$XDG_RUNTIME_DIR/immurok-touch-context.json`.
 
 MIT
